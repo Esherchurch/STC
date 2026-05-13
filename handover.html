@@ -304,6 +304,7 @@
   .project-section {
     margin-bottom: 60px;
     page-break-inside: avoid;
+    scroll-margin-top: 60px;
   }
 
   .project-header {
@@ -361,6 +362,25 @@
   .project-notes ul, .project-notes ol { padding-left: 20px; }
   .project-notes li { margin-bottom: 4px; }
   .project-notes a { color: var(--stc-red); }
+
+  /* Search hit highlights */
+  .search-hit {
+    background: #fff3cd;
+    border-radius: 2px;
+    padding: 0 2px;
+    cursor: pointer;
+    border-bottom: 2px solid #f0ad00;
+    transition: background 0.15s;
+  }
+  .search-hit:hover {
+    background: #ffe066;
+  }
+  .search-hit-anchor {
+    display: block;
+    height: 0;
+    overflow: hidden;
+    scroll-margin-top: 70px;
+  }
 
   /* Auto-linkified bare URLs */
   a.auto-link {
@@ -699,11 +719,11 @@
 
 <!-- LAUNCHER -->
 <!-- AI answer overlay -->
-<div id="aiPanelOverlay" onclick="closeAiPanel()"></div>
+<div id="aiPanelOverlay" onclick="window.closeAiPanel(true)"></div>
 <div id="aiAnswerPanel">
   <div class="aap-header">
     <span>Smart Search</span>
-    <button class="aap-close" onclick="closeAiPanel()">✕</button>
+    <button class="aap-close" onclick="window.closeAiPanel(true)">✕</button>
   </div>
   <div class="aap-query" id="aapQuery"></div>
   <div class="aap-body" id="aapBody"></div>
@@ -723,7 +743,8 @@
     <button class="search-send-btn" id="searchSendBtn" title="Search">⏎</button>
   </div>
   <div class="toolbar-actions">
-    <button class="tbtn secondary" onclick="window.print()">🖨 Print / Save PDF</button>
+    <button class="tbtn secondary" id="exportWordBtn" onclick="exportWord()" style="display:none;">📄 Export Word</button>
+      <button class="tbtn secondary" onclick="window.print()">🖨 Print / Save PDF</button>
   </div>
 </div>
 
@@ -905,6 +926,9 @@ async function generateReport() {
 }
 
 function buildReport(projects, boardMap) {
+  // Store for Word export
+  window._rawProjects = projects;
+  window._rawBoardMap = boardMap;
   const total = projects.length;
   const done = projects.filter(p => p.status === 'Completed').length;
   const inProg = projects.filter(p => p.status === 'In Progress').length;
@@ -1066,6 +1090,7 @@ function buildReport(projects, boardMap) {
 
   // ── SMART SEARCH ──
   window._projectIndex = [];
+  let _highlightCounter = 0;
 
   function stripHtml(html) {
     if (!html) return '';
@@ -1086,186 +1111,410 @@ function buildReport(projects, boardMap) {
           logs: stripHtml(logs)
         };
       });
-      // Full plain-text blob for scoring
+      const plainNotes = stripHtml(p.notes);
+      const allText = [
+        plainNotes,
+        ...subs.map(s => [s.title, s.notes, s.logs].join(' '))
+      ].filter(Boolean).join(' ');
+
       const blob = [
         p.title, p.owner, p.status, p.contact,
-        boardMap[p.boardId],
-        stripHtml(p.notes),
-        ...subs.map(s => [s.title, s.owner, s.status, s.notes, s.logs].join(' '))
+        boardMap[p.boardId], allText
       ].filter(Boolean).join(' ').toLowerCase();
 
-      // Rich text for sending to AI — preserves all detail
-      const richText = [
-        `PROJECT: ${p.title}`,
-        `Board: ${boardMap[p.boardId] || 'N/A'} | Lead: ${p.owner || 'N/A'} | Status: ${p.status || 'N/A'} | Start: ${p.startDate || 'N/A'} | End: ${p.endDate || 'N/A'} | Contact: ${p.contact || 'N/A'}`,
-        `Notes: ${stripHtml(p.notes)}`,
-        subs.length > 0 ? 'TASKS:\n' + subs.map(s =>
-          `  - ${s.title} | Status: ${s.status} | Lead: ${s.owner}\n    Notes: ${s.notes}\n    Updates: ${s.logs}`
-        ).join('\n') : ''
-      ].filter(Boolean).join('\n');
+      const sentences = allText
+        .replace(/([.!?\n])+/g, '|').split('|')
+        .map(s => s.trim()).filter(s => s.length > 15);
 
-      return { id: p.id, title: p.title || '', blob, richText };
+      return {
+        id: p.id,
+        title: p.title || '',
+        owner: p.owner || '',
+        status: p.status || '',
+        endDate: p.endDate || '',
+        contact: p.contact || '',
+        board: boardMap[p.boardId] || '',
+        subs, plainNotes, sentences, blob
+      };
     });
   }
 
-  // Stop-words stripped before keyword scoring
   const STOP = new Set(['what','is','the','a','an','are','was','were','be','been','has','have',
     'had','with','for','in','on','at','to','of','and','or','who','how','when','where','which',
     'do','does','did','there','any','all','its','it','this','that','these','those','happening',
     'update','status','latest','about','tell','me','us','please','can','you','find','get','give',
     'show','whats','whos','hows','whens','current','currently']);
 
-  function tokenise(q) {
-    return q.toLowerCase()
+  // Extract both single keywords AND multi-word phrases (2-3 consecutive non-stop words)
+  function extractTerms(query) {
+    const words = query.toLowerCase()
       .replace(/[^a-z0-9\s'-]/g, ' ')
       .split(/\s+/)
       .map(t => t.replace(/^'+|'+$/g, ''))
-      .filter(t => t.length > 1 && !STOP.has(t));
+      .filter(t => t.length > 1);
+
+    const phrases = [];
+    // Build phrases of 2-3 consecutive non-stop words
+    for (let i = 0; i < words.length; i++) {
+      if (!STOP.has(words[i])) {
+        // 3-word phrase
+        if (i + 2 < words.length && !STOP.has(words[i+1]) && !STOP.has(words[i+2])) {
+          phrases.push(words.slice(i, i+3).join(' '));
+        }
+        // 2-word phrase
+        if (i + 1 < words.length && !STOP.has(words[i+1])) {
+          phrases.push(words.slice(i, i+2).join(' '));
+        }
+      }
+    }
+    // Single meaningful words
+    const singles = words.filter(t => !STOP.has(t) && t.length > 1);
+    // Deduplicate — phrases first (more specific), then singles
+    const all = [...new Set([...phrases, ...singles])];
+    return { phrases, singles, all };
   }
 
-  function scoreProject(blob, terms) {
+  function scoreProject(proj, terms) {
     let score = 0;
-    terms.forEach(term => {
-      const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g');
-      const hits = (blob.match(re) || []).length;
+    const { phrases, singles } = terms;
+    // Phrases score much higher — they narrow the result
+    phrases.forEach(phrase => {
+      if (proj.blob.includes(phrase)) {
+        if (proj.title.toLowerCase().includes(phrase)) score += 30;
+        else score += 15;
+      }
+    });
+    singles.forEach(term => {
+      if (proj.title.toLowerCase().includes(term)) score += 10;
+      if (proj.owner.toLowerCase().includes(term)) score += 8;
+      proj.subs.forEach(s => {
+        if (s.title.toLowerCase().includes(term)) score += 8;
+        if (s.owner.toLowerCase().includes(term)) score += 6;
+      });
+      const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+      const hits = (proj.blob.match(re) || []).length;
       score += hits * 2;
     });
     return score;
   }
 
-  async function runSmartSearch() {
+  function detectIntent(query) {
+    const q = query.toLowerCase();
+    if (/who|contact|lead|responsible|dealing|surveyor|solicitor|lawyer|agent|manager|landlord|tenant/.test(q))
+      return 'who';
+    if (/what.*(happen|going|situation|update|progress|status)|status|progress|update/.test(q))
+      return 'what';
+    if (/when|deadline|due|date|expir|renew/.test(q))
+      return 'when';
+    return 'general';
+  }
+
+  function extractNearbyNames(text, keywords) {
+    const results = [];
+    keywords.forEach(kw => {
+      const re = new RegExp(kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const snippet = text.slice(Math.max(0, m.index - 200), m.index + 200);
+        const nameRe = /\b([A-Z][a-z]{1,15})(?:\s+[A-Z][a-z]{1,15}){1,2}\b/g;
+        let nm;
+        while ((nm = nameRe.exec(snippet)) !== null) {
+          const name = nm[0];
+          if (!/^(Save|The|Children|Glasgow|Edinburgh|London|Street|Road|House|Ltd|Project|Status|Board|Contact|Notes|Background|Date|Claim|Reference|Client|In|Progress|Not|Started|Completed|January|February|March|April|May|June|July|August|September|October|November|December)/.test(name)) {
+            results.push(name);
+          }
+        }
+      }
+    });
+    return [...new Set(results)];
+  }
+
+  function findRelevantSentences(proj, searchTerms, max) {
+    const allTerms = searchTerms.all;
+    return proj.sentences.map(s => {
+      const sl = s.toLowerCase();
+      let hits = 0;
+      allTerms.forEach(t => { if (sl.includes(t)) hits++; });
+      return { s, hits };
+    }).filter(x => x.hits > 0).sort((a, b) => b.hits - a.hits)
+      .slice(0, max).map(x => x.s);
+  }
+
+  // ── HIGHLIGHT IN REPORT ──
+
+  function clearHighlights() {
+    document.querySelectorAll('.search-hit').forEach(el => {
+      const parent = el.parentNode;
+      if (parent) {
+        parent.replaceChild(document.createTextNode(el.textContent), el);
+        parent.normalize();
+      }
+    });
+    document.querySelectorAll('.search-hit-anchor').forEach(el => el.remove());
+    _highlightCounter = 0;
+  }
+
+  // Returns array of {term, anchorId, element} for each highlight placed
+  function highlightTermsInReport(searchTerms) {
+    clearHighlights();
+    // Use phrases first (longer match), then singles — deduped
+    const termsToHighlight = searchTerms.all.filter(t => t.length > 2);
+    if (termsToHighlight.length === 0) return [];
+
+    const escaped = termsToHighlight.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    // Sort longest first so phrases match before their constituent words
+    escaped.sort((a, b) => b.length - a.length);
+    const re = new RegExp('(' + escaped.join('|') + ')', 'gi');
+
+    const hits = []; // { anchorId, term }
+    const containers = document.querySelectorAll(
+      '.project-notes, .subtask-notes, .note-log-text, .subtask-title, .project-title'
+    );
+    containers.forEach(container => walkAndHighlight(container, re, hits));
+    return hits;
+  }
+
+  function walkAndHighlight(node, re, hits) {
+    if (node.nodeType === 3) {
+      const text = node.textContent;
+      re.lastIndex = 0;
+      if (!re.test(text)) { re.lastIndex = 0; return; }
+      re.lastIndex = 0;
+
+      const frag = document.createDocumentFragment();
+      let last = 0, m;
+      re.lastIndex = 0;
+      while ((m = re.exec(text)) !== null) {
+        if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+        const anchorId = 'sh-' + (++_highlightCounter);
+        const anchor = document.createElement('span');
+        anchor.className = 'search-hit-anchor';
+        anchor.id = anchorId;
+        const mark = document.createElement('mark');
+        mark.className = 'search-hit';
+        mark.textContent = m[0];
+        mark.dataset.anchorId = anchorId;
+        mark.onclick = () => { window.location.hash = '#' + anchorId; };
+        frag.appendChild(anchor);
+        frag.appendChild(mark);
+        hits.push({ anchorId, term: m[0].toLowerCase() });
+        last = m.index + m[0].length;
+      }
+      if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+      node.parentNode.replaceChild(frag, node);
+      return;
+    }
+    if (node.classList && (node.classList.contains('search-hit') || node.tagName === 'A')) return;
+    Array.from(node.childNodes).forEach(child => walkAndHighlight(child, re, child.nodeType === 1 ? re : re, hits));
+  }
+
+  // Fix walkAndHighlight call — remove extra re arg
+  function walkAndHighlight(node, re, hits) {
+    if (node.nodeType === 3) {
+      const text = node.textContent;
+      re.lastIndex = 0;
+      if (!re.test(text)) { re.lastIndex = 0; return; }
+      re.lastIndex = 0;
+      const frag = document.createDocumentFragment();
+      let last = 0, m;
+      re.lastIndex = 0;
+      while ((m = re.exec(text)) !== null) {
+        if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+        const anchorId = 'sh-' + (++_highlightCounter);
+        const anchor = document.createElement('span');
+        anchor.className = 'search-hit-anchor';
+        anchor.id = anchorId;
+        const mark = document.createElement('mark');
+        mark.className = 'search-hit';
+        mark.textContent = m[0];
+        mark.dataset.anchorId = anchorId;
+        mark.onclick = () => { window.location.hash = '#' + anchorId; };
+        frag.appendChild(anchor);
+        frag.appendChild(mark);
+        hits.push({ anchorId, term: m[0].toLowerCase() });
+        last = m.index + m[0].length;
+      }
+      if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+      node.parentNode.replaceChild(frag, node);
+      return;
+    }
+    if (node.classList && (node.classList.contains('search-hit') || node.tagName === 'A')) return;
+    Array.from(node.childNodes).forEach(child => walkAndHighlight(child, re, hits));
+  }
+
+  // ── SEARCH ──
+
+  function runSmartSearch() {
     const input = document.getElementById('smartSearchInput');
     const query = (input ? input.value : '').trim();
     if (!query) return;
 
     const index = window._projectIndex || [];
     if (index.length === 0) {
-      showPanel(query, '<p>Report not yet generated. Please generate the report first.</p>', null);
+      showPanel(query, `<p>Report not yet generated. Please generate the report first.</p>`, null, [], []);
       return;
     }
 
-    // Show thinking state immediately
-    showPanel(query, `
-      <div class="aap-thinking">
-        <div class="dot-pulse"><span></span><span></span><span></span></div>
-        Reading project data…
-      </div>`, null);
+    const terms = extractTerms(query);
+    if (terms.singles.length === 0) {
+      showPanel(query, `<p>Please enter a more specific question.</p>`, null, [], []);
+      return;
+    }
 
-    const terms = tokenise(query);
-
-    // Score all projects and pick top 3 most relevant
+    // Score projects — phrases heavily weight the result
     const scored = index
-      .map(p => ({ proj: p, score: scoreProject(p.blob, terms) }))
+      .map(p => ({ proj: p, score: scoreProject(p, terms) }))
       .filter(x => x.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 3);
+      .sort((a, b) => b.score - a.score);
 
     if (scored.length === 0) {
-      showPanel(query, '<p>No projects matched that query. Try different keywords — e.g. a street name, person's name, or project topic.</p>', null);
+      showPanel(query, `<p>No projects matched. Try a street name, person name, or topic.</p>`, null, [], []);
       return;
     }
 
-    // Build context from the top matches — rich text with all notes and task detail
-    const context = scored.map(x => x.proj.richText).join('\n\n---\n\n');
-    const topId = scored[0].proj.id;
+    const top = scored[0].proj;
+    const others = scored.slice(1, 4);
+    const intent = detectIntent(query);
 
-    // Send to Claude for a direct, specific answer
-    const systemPrompt = `You are an assistant helping someone navigate a workplace property handover document for Save the Children.
-You will be given the full text of one or more projects from the database, including task notes, update logs, leads, and contacts.
-Answer the user's question directly and specifically — if they ask who someone is, give the name. If they ask what is happening, summarise the current situation concisely.
-Be brief (2-4 sentences max). Use the exact names, statuses and details from the data.
-If the answer isn't in the data, say so clearly.
-End your response with exactly one line in this format (no other JSON anywhere): {"jumpTo":"PROJECT_ID"}
-The PROJECT_ID to use is: ${topId}`;
-
-    try {
-      const resp = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: 'claude-sonnet-4-20250514',
-          max_tokens: 400,
-          system: systemPrompt,
-          messages: [{ role: 'user', content: `Project data:\n\n${context}\n\nQuestion: ${query}` }]
-        })
-      });
-
-      if (!resp.ok) {
-        throw new Error(`API error ${resp.status}`);
+    // Build text answer
+    let answerHtml = '';
+    if (intent === 'who') {
+      const allText = [top.plainNotes, ...top.subs.map(s => s.title + ' ' + s.notes + ' ' + s.logs)].join(' ');
+      const names = extractNearbyNames(allText, terms.singles);
+      answerHtml += `<p><strong>${top.title}</strong></p>`;
+      if (names.length > 0) {
+        answerHtml += `<p>Found: <strong>${names.join(' / ')}</strong></p>`;
+      } else {
+        const leads = [top.owner, ...top.subs.map(s => s.owner)].filter(Boolean);
+        if (leads.length) answerHtml += `<p>Lead(s): <strong>${[...new Set(leads)].join(' / ')}</strong></p>`;
       }
-
-      const data = await resp.json();
-      const raw = (data.content || []).map(b => b.text || '').join('').trim();
-
-      // Extract jumpTo
-      let jumpId = topId; // default to top keyword match
-      const jumpMatch = raw.match(/\{\s*"jumpTo"\s*:\s*"([^"]+)"\s*\}/);
-      if (jumpMatch) jumpId = jumpMatch[1];
-
-      // Clean answer — remove the JSON line
-      const answer = raw.replace(/\{\s*"jumpTo"\s*:[^}]+\}\s*/g, '').trim();
-
-      // Render as paragraphs
-      const answerHtml = answer.split('\n').filter(l => l.trim()).map(l => `<p>${l}</p>`).join('');
-      showPanel(query, answerHtml, jumpId);
-
-    } catch(err) {
-      // Fallback: if API fails, show keyword result with excerpt
-      const top = scored[0].proj;
-      const excerpt = top.richText.slice(0, 400) + '…';
-      showPanel(query,
-        `<p style="color:#c0241a; font-size:12px; margin-bottom:10px;">⚠ Could not reach AI (${err.message}). Showing keyword match:</p>
-         <p><strong>${top.title}</strong></p>
-         <p style="font-size:13px; color:#888;">${excerpt}</p>`,
-        top.id
-      );
+      const rel = findRelevantSentences(top, terms, 2);
+      if (rel.length) answerHtml += `<p style="font-size:13px;color:#888;margin-top:6px;">${rel.join(' ')}</p>`;
+    } else if (intent === 'when') {
+      answerHtml += `<p><strong>${top.title}</strong></p>`;
+      if (top.endDate) answerHtml += `<p>Due: <strong>${top.endDate}</strong></p>`;
+      const rel = findRelevantSentences(top, terms, 2);
+      if (rel.length) answerHtml += `<p style="font-size:13px;color:#888;">${rel.join(' ')}</p>`;
+    } else {
+      answerHtml += `<p><strong>${top.title}</strong> — ${top.status || 'No status'}</p>`;
+      if (top.owner) answerHtml += `<p>Lead: ${top.owner}</p>`;
+      const rel = findRelevantSentences(top, terms, 3);
+      if (rel.length) answerHtml += `<p style="font-size:13px;color:#888;margin-top:6px;">${rel.join(' ')}</p>`;
     }
+
+    // Highlight terms in the report and collect hits
+    const hits = highlightTermsInReport(terms);
+
+    // Group hits by term for the clickable list
+    const termHits = {};
+    hits.forEach(h => {
+      const key = h.term;
+      if (!termHits[key]) termHits[key] = [];
+      termHits[key].push(h.anchorId);
+    });
+
+    showPanel(query, answerHtml, top.id, termHits, others);
   }
 
-  function showPanel(query, bodyHtml, jumpId) {
+  function showPanel(query, answerHtml, jumpId, termHits, others) {
     document.getElementById('aapQuery').textContent = query;
     const bodyEl = document.getElementById('aapBody');
-    bodyEl.innerHTML = bodyHtml;
+    bodyEl.innerHTML = answerHtml;
 
+    // ── FOUND TERMS AS CLICKABLE LINKS ──
+    const termKeys = Object.keys(termHits || {});
+    if (termKeys.length > 0) {
+      const section = document.createElement('div');
+      section.style.cssText = 'margin-top:14px; padding-top:10px; border-top:1px solid #eee;';
+
+      const label = document.createElement('p');
+      label.style.cssText = 'font-size:10px; font-weight:700; letter-spacing:0.15em; text-transform:uppercase; color:#aaa; margin-bottom:8px;';
+      label.textContent = 'Found in document — click to jump:';
+      section.appendChild(label);
+
+      const list = document.createElement('div');
+      list.style.cssText = 'display:flex; flex-wrap:wrap; gap:6px;';
+
+      // Track position within each term for ↑↓ cycling
+      const termPos = {};
+      termKeys.forEach(term => {
+        termPos[term] = 0;
+        const anchorIds = termHits[term];
+        const count = anchorIds.length;
+
+        const chip = document.createElement('button');
+        chip.style.cssText = 'background:#fff3cd; border:1px solid #f0ad00; border-radius:3px; padding:4px 10px; font-size:12px; font-weight:600; color:#333; cursor:pointer; display:inline-flex; align-items:center; gap:4px;';
+
+        const termLabel = document.createElement('span');
+        termLabel.textContent = term;
+
+        const badge = document.createElement('span');
+        badge.style.cssText = 'background:#f0ad00; color:white; border-radius:10px; padding:1px 6px; font-size:10px; font-weight:700;';
+        badge.textContent = count;
+
+        chip.appendChild(termLabel);
+        chip.appendChild(badge);
+
+        chip.onclick = () => {
+          const idx = termPos[term] % count;
+          // Use plain anchor navigation - most reliable cross-browser
+          window.location.hash = '#' + anchorIds[idx];
+          termPos[term]++;
+          badge.textContent = (idx + 1) + '/' + count;
+          setTimeout(() => { badge.textContent = count; }, 1500);
+        };
+
+        list.appendChild(chip);
+      });
+
+      section.appendChild(list);
+      bodyEl.appendChild(section);
+    }
+
+    // ── GO TO PROJECT LINK ──
     if (jumpId) {
       const proj = (window._projectIndex || []).find(p => p.id === jumpId);
-      const label = proj ? proj.title : 'project';
-      const btn = document.createElement('button');
-      btn.className = 'aap-jump-btn';
-      btn.textContent = '→ Go to: ' + label;
-      btn.onclick = () => {
-        window.closeAiPanel();
-        setTimeout(() => {
-          const target = document.getElementById('proj-' + jumpId);
-          if (target) {
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-            window.scrollBy(0, -60);
-            target.style.transition = 'background 0.5s';
-            target.style.background = '#fff3cd';
-            setTimeout(() => { target.style.background = ''; }, 2500);
-          }
-        }, 150);
-      };
-      bodyEl.appendChild(btn);
+      const a = document.createElement('a');
+      a.className = 'aap-jump-btn';
+      a.style.cssText = 'margin-top:12px; display:inline-block; text-decoration:none;';
+      a.href = '#proj-' + jumpId;
+      a.textContent = '→ Go to: ' + (proj ? proj.title : 'project');
+      bodyEl.appendChild(a);
+    }
+
+    // ── OTHER MATCHES ──
+    if (others && others.length > 0) {
+      const otherDiv = document.createElement('p');
+      otherDiv.style.cssText = 'margin-top:12px; font-size:12px; color:#aaa; border-top:1px solid #f0f0f0; padding-top:8px;';
+      otherDiv.innerHTML = 'Also matched: ' + others.map(x =>
+        `<a href="#proj-${x.proj.id}" onclick="window.closeAiPanel()" style="color:#aaa;">${x.proj.title}</a>`
+      ).join(', ');
+      bodyEl.appendChild(otherDiv);
     }
 
     document.getElementById('aiAnswerPanel').style.display = 'block';
     document.getElementById('aiPanelOverlay').style.display = 'block';
   }
 
-  window.closeAiPanel = function() {
+  window.closeAiPanel = function(clearHits) {
     document.getElementById('aiAnswerPanel').style.display = 'none';
     document.getElementById('aiPanelOverlay').style.display = 'none';
+    // Only clear highlights if explicitly asked (e.g. user clicks X)
+    if (clearHits) clearHighlights();
   };
 
   // Build the search index now that projects and boardMap are in scope
   buildSearchIndex(projects, boardMap);
 
+  // Show export button
+  const exportBtn = document.getElementById('exportWordBtn');
+  if (exportBtn) exportBtn.style.display = 'inline-block';
+
   // Enable the search input now that data is ready
   const si = document.getElementById('smartSearchInput');
   if (si) {
     si.disabled = false;
-    si.placeholder = "Ask anything… e.g. who is the surveyor for Darnley Street?";
+    si.placeholder = "Ask anything\u2026 e.g. who is the surveyor for Darnley Street?";
   }
 
   // Show toolbar and wire up search events
@@ -1282,19 +1531,315 @@ The PROJECT_ID to use is: ${topId}`;
     searchBtn.addEventListener('click', runSmartSearch);
   }
 
-    // ── Smooth scroll for anchor links
-  reportEl.querySelectorAll('a[href^="#"]').forEach(a => {
-    a.addEventListener('click', e => {
-      const target = document.querySelector(a.getAttribute('href'));
-      if (target) {
-        e.preventDefault();
-        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        // Offset for fixed toolbar
-        window.scrollBy(0, -56);
-      }
-    });
-  });
+    // Anchor links use native browser navigation - no JS interception needed
 }
+
+  // ── WORD EXPORT ──
+  async function exportWord() {
+    const btn = document.getElementById('exportWordBtn');
+    const projects = window._rawProjects;
+    const boardMap = window._rawBoardMap;
+    if (!projects) { alert('Please generate the report first.'); return; }
+
+    btn.textContent = '⏳ Building…';
+    btn.disabled = true;
+
+    try {
+      // Load docx from CDN
+      const script = document.createElement('script');
+      script.src = 'https://unpkg.com/docx@8.5.0/build/index.js';
+      await new Promise((res, rej) => { script.onload = res; script.onerror = rej; document.head.appendChild(script); });
+
+      const {
+        Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell,
+        HeadingLevel, AlignmentType, BorderStyle, WidthType, ShadingType,
+        InternalHyperlink, Bookmark, PageBreak, ExternalHyperlink,
+        UnderlineType, LevelFormat
+      } = docx;
+
+      const today = new Date().toLocaleDateString('en-GB', { day:'numeric', month:'long', year:'numeric' });
+      const RED = 'C0241A';
+      const DARK = '1A1A1A';
+      const MID = '555555';
+      const RULE_COLOR = 'E0D8D0';
+
+      // Helper: plain text from HTML
+      function plain(html) {
+        if (!html) return '';
+        const d = document.createElement('div');
+        d.innerHTML = html;
+        return (d.textContent || '').trim();
+      }
+
+      // Helper: safe bookmark ID (Word bookmarks: letters/numbers/underscore, max 40 chars)
+      function bmId(id) {
+        return ('proj_' + String(id).replace(/[^a-zA-Z0-9]/g, '_')).slice(0, 40);
+      }
+
+      const children = [];
+
+      // ── COVER ──
+      children.push(new Paragraph({
+        children: [new TextRun({ text: 'SAVE THE CHILDREN', bold: true, size: 18, color: RED, characterSpacing: 80 })],
+        spacing: { before: 0, after: 200 }
+      }));
+      children.push(new Paragraph({
+        heading: HeadingLevel.HEADING_1,
+        children: [new TextRun({ text: 'Workplace Handover Report', bold: true, size: 56, color: DARK, font: 'Arial' })]
+      }));
+      children.push(new Paragraph({
+        border: { bottom: { style: BorderStyle.SINGLE, size: 12, color: RED, space: 1 } },
+        spacing: { before: 200, after: 400 }
+      }));
+      children.push(new Paragraph({
+        children: [
+          new TextRun({ text: 'Generated:  ', bold: true, size: 20, color: MID }),
+          new TextRun({ text: today, size: 20 }),
+          new TextRun({ text: '       Total Projects:  ', bold: true, size: 20, color: MID }),
+          new TextRun({ text: String(projects.length), size: 20 })
+        ],
+        spacing: { after: 600 }
+      }));
+
+      // ── INDEX ──
+      children.push(new Paragraph({
+        children: [new TextRun({ text: 'PROJECT INDEX', bold: true, size: 18, color: RED, characterSpacing: 60 })],
+        spacing: { before: 0, after: 200 }
+      }));
+
+      const border = { style: BorderStyle.SINGLE, size: 1, color: RULE_COLOR };
+      const cellBorders = { top: border, bottom: border, left: { style: BorderStyle.NONE }, right: { style: BorderStyle.NONE } };
+      const cellMargins = { top: 80, bottom: 80, left: 120, right: 120 };
+
+      // Header row
+      const indexRows = [
+        new TableRow({
+          tableHeader: true,
+          children: ['#','Project','Lead','Board','Due','Status'].map((h, i) => {
+            const widths = [400, 3600, 1600, 1400, 1000, 1200];
+            return new TableCell({
+              width: { size: widths[i], type: WidthType.DXA },
+              borders: { top: { style: BorderStyle.SINGLE, size: 6, color: DARK }, bottom: { style: BorderStyle.SINGLE, size: 6, color: DARK }, left: { style: BorderStyle.NONE }, right: { style: BorderStyle.NONE } },
+              margins: cellMargins,
+              shading: { fill: 'FFFFFF', type: ShadingType.CLEAR },
+              children: [new Paragraph({ children: [new TextRun({ text: h, bold: true, size: 18, color: MID, allCaps: true })] })]
+            });
+          })
+        })
+      ];
+
+      projects.forEach((p, i) => {
+        const bm = bmId(p.id);
+        const statusColors = { 'Completed': '1E7E34', 'In Progress': 'D4860A' };
+        const sColor = statusColors[p.status] || '888888';
+        const rowWidths = [400, 3600, 1600, 1400, 1000, 1200];
+        const rowData = [
+          String(i+1).padStart(2,'0'),
+          p.title || 'Untitled',
+          p.owner || '—',
+          boardMap[p.boardId] || '—',
+          p.endDate || '—',
+          p.status || '—'
+        ];
+        indexRows.push(new TableRow({
+          children: rowData.map((val, ci) => new TableCell({
+            width: { size: rowWidths[ci], type: WidthType.DXA },
+            borders: cellBorders,
+            margins: cellMargins,
+            shading: { fill: 'FFFFFF', type: ShadingType.CLEAR },
+            children: [new Paragraph({
+              children: ci === 1
+                // Project title = internal hyperlink to bookmark
+                ? [new InternalHyperlink({ anchor: bm, children: [new TextRun({ text: val, size: 20, color: '0563C1', underline: { type: UnderlineType.SINGLE } })] })]
+                : [new TextRun({ text: val, size: 20, color: ci === 5 ? sColor : DARK, bold: ci === 5 })]
+            })]
+          }))
+        }));
+      });
+
+      children.push(new Table({
+        width: { size: 9200, type: WidthType.DXA },
+        columnWidths: [400, 3600, 1600, 1400, 1000, 1200],
+        rows: indexRows
+      }));
+
+      // ── PROJECT SECTIONS ──
+      children.push(new Paragraph({
+        children: [new PageBreak()],
+        spacing: { after: 0 }
+      }));
+
+      projects.forEach((p, i) => {
+        const bm = bmId(p.id);
+        const subs = p.subProjects || [];
+        const files = p.files || [];
+
+        // Section heading with bookmark anchor
+        children.push(new Paragraph({
+          heading: HeadingLevel.HEADING_1,
+          border: { top: { style: BorderStyle.SINGLE, size: 12, color: DARK, space: 4 } },
+          spacing: { before: 400, after: 100 },
+          children: [
+            new Bookmark({ id: bm, children: [
+              new TextRun({ text: `${String(i+1).padStart(2,'0')}  ${p.title || 'Untitled'}`, bold: true, size: 36, color: DARK, font: 'Arial' })
+            ] })
+          ]
+        }));
+
+        // Status + meta
+        const statusColors = { 'Completed': '1E7E34', 'In Progress': 'D4860A' };
+        const sColor = statusColors[p.status] || '888888';
+        children.push(new Paragraph({
+          spacing: { after: 120 },
+          children: [
+            new TextRun({ text: p.status || 'No status', bold: true, size: 20, color: sColor }),
+            p.owner ? new TextRun({ text: `   Lead: ${p.owner}`, size: 20, color: MID }) : new TextRun(''),
+            p.endDate ? new TextRun({ text: `   Due: ${p.endDate}`, size: 20, color: MID }) : new TextRun(''),
+            boardMap[p.boardId] ? new TextRun({ text: `   Board: ${boardMap[p.boardId]}`, size: 20, color: MID }) : new TextRun('')
+          ].filter(r => r)
+        }));
+
+        // Notes
+        if (p.notes) {
+          const noteText = plain(p.notes);
+          if (noteText) {
+            // Split into paragraphs on newlines
+            noteText.split(/\n+/).filter(l => l.trim()).forEach(line => {
+              children.push(new Paragraph({
+                border: { left: { style: BorderStyle.SINGLE, size: 12, color: RED, space: 8 } },
+                indent: { left: 300 },
+                spacing: { after: 80 },
+                children: [new TextRun({ text: line.trim(), size: 20, color: MID })]
+              }));
+            });
+          }
+        }
+
+        // Attachments / links
+        files.forEach(f => {
+          children.push(new Paragraph({
+            spacing: { after: 60 },
+            children: [
+              new TextRun({ text: '📎 ', size: 20 }),
+              new ExternalHyperlink({
+                link: f.url,
+                children: [new TextRun({ text: f.name || f.url, size: 20, color: '0563C1', underline: { type: UnderlineType.SINGLE } })]
+              })
+            ]
+          }));
+        });
+
+        // Subtasks
+        if (subs.length > 0) {
+          children.push(new Paragraph({
+            heading: HeadingLevel.HEADING_2,
+            spacing: { before: 240, after: 120 },
+            children: [new TextRun({ text: `Tasks (${subs.length})`, bold: true, size: 24, color: DARK })]
+          }));
+
+          subs.forEach(sub => {
+            const subSColor = statusColors[sub.status] || '888888';
+            // Task title
+            children.push(new Paragraph({
+              border: { left: { style: BorderStyle.SINGLE, size: 18, color: subSColor, space: 8 } },
+              indent: { left: 240 },
+              spacing: { before: 160, after: 60 },
+              children: [new TextRun({ text: sub.title || 'Untitled task', bold: true, size: 22, color: DARK })]
+            }));
+            // Task meta
+            const metaParts = [];
+            if (sub.status) metaParts.push(sub.status);
+            if (sub.owner || sub.lead) metaParts.push(`Lead: ${sub.owner || sub.lead}`);
+            if (sub.endDate) metaParts.push(`Due: ${sub.endDate}`);
+            if (metaParts.length > 0) {
+              children.push(new Paragraph({
+                indent: { left: 240 },
+                spacing: { after: 80 },
+                children: [new TextRun({ text: metaParts.join('   '), size: 18, color: MID })]
+              }));
+            }
+            // Task notes
+            if (sub.notes) {
+              const subNoteText = plain(sub.notes);
+              subNoteText.split(/\n+/).filter(l => l.trim()).forEach(line => {
+                children.push(new Paragraph({
+                  indent: { left: 240 },
+                  spacing: { after: 60 },
+                  children: [new TextRun({ text: line.trim(), size: 20, color: MID })]
+                }));
+              });
+            }
+            // Update log
+            const noteLog = sub.noteLog || [];
+            if (noteLog.length > 0) {
+              [...noteLog].reverse().forEach(n => {
+                children.push(new Paragraph({
+                  indent: { left: 360 },
+                  spacing: { after: 40 },
+                  children: [
+                    new TextRun({ text: (n.ts || '') + '  ', bold: true, size: 18, color: MID }),
+                    new TextRun({ text: plain(n.text) || '', size: 18, color: DARK })
+                  ]
+                }));
+              });
+            }
+          });
+        }
+
+        // Back to index link
+        children.push(new Paragraph({
+          spacing: { before: 200, after: 100 },
+          children: [
+            new InternalHyperlink({
+              anchor: 'index_top',
+              children: [new TextRun({ text: '↑ Back to index', size: 18, color: MID, underline: { type: UnderlineType.SINGLE } })]
+            })
+          ]
+        }));
+      });
+
+      // Build document
+      const doc = new Document({
+        styles: {
+          default: { document: { run: { font: 'Arial', size: 20 } } },
+          paragraphStyles: [
+            { id: 'Heading1', name: 'Heading 1', basedOn: 'Normal', next: 'Normal', quickFormat: true,
+              run: { size: 36, bold: true, font: 'Arial', color: DARK },
+              paragraph: { spacing: { before: 240, after: 120 }, outlineLevel: 0 } },
+            { id: 'Heading2', name: 'Heading 2', basedOn: 'Normal', next: 'Normal', quickFormat: true,
+              run: { size: 24, bold: true, font: 'Arial', color: DARK },
+              paragraph: { spacing: { before: 160, after: 80 }, outlineLevel: 1 } }
+          ]
+        },
+        sections: [{
+          properties: {
+            page: {
+              size: { width: 11906, height: 16838 },
+              margin: { top: 1440, right: 1440, bottom: 1440, left: 1440 }
+            }
+          },
+          children
+        }]
+      });
+
+      const buffer = await Packer.toBuffer(doc);
+      const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `STC_Handover_${today.replace(/[^a-z0-9]/gi,'_')}.docx`;
+      a.click();
+      URL.revokeObjectURL(url);
+
+    } catch(err) {
+      alert('Export failed: ' + err.message);
+      console.error(err);
+    } finally {
+      btn.textContent = '📄 Export Word';
+      btn.disabled = false;
+    }
+  }
+
 </script>
 </body>
 </html>
